@@ -2308,10 +2308,21 @@ function SendView({ connection, publicKey, balance, solBalance, price, toUSD, on
             throw new Error('Conversion produced no USDT')
           }
 
+          // Reserve the recipient USDT ATA rent only if that ATA really has to be created.
+          // Reserving it unconditionally made withAutoSOL try to buy SOL the transfer does
+          // not need — which, after a MAX send has spent all h173k, failed with NO_H173K and
+          // left the converted USDT unsent. If the check itself fails, keep the old
+          // (conservative) assumption that the ATA is missing.
+          let recipientUsdtAtaRent = 0.00204
+          try {
+            const recipientUsdtAta = await getAssociatedTokenAddress(USDT_MINT, recipientPubkey)
+            if (await connection.getAccountInfo(recipientUsdtAta)) recipientUsdtAtaRent = 0
+          } catch { /* keep conservative default */ }
+
           const sig = await withAutoSOL(
             () => usdtSwap.transferUsdt(recipientPubkey, usdtRaw),
             onSwap,
-            0.00204 + 0.000005 // recipient USDT ATA (if new) + base fee
+            recipientUsdtAtaRent + 0.000005 // recipient USDT ATA (only if new) + base fee
           )
 
           setSentToken('USDT')

@@ -25,7 +25,7 @@ import {
 import {
   TOKEN_PROGRAM_ID,
   getAssociatedTokenAddress,
-  createAssociatedTokenAccountInstruction,
+  createAssociatedTokenAccountIdempotentInstruction,
   createTransferInstruction,
   getAccount,
 } from '@solana/spl-token'
@@ -287,8 +287,10 @@ export function useUsdtSwap(connection, wallet) {
       await getAccount(connection, userOutputAccount)
     } catch {
       outputExisted = false
+      // Idempotent: if a lagging RPC wrongly reported the ATA as missing, this is a
+      // no-op instead of an "account already in use" failure of the whole swap.
       transaction.add(
-        createAssociatedTokenAccountInstruction(
+        createAssociatedTokenAccountIdempotentInstruction(
           wallet.publicKey,
           userOutputAccount,
           wallet.publicKey,
@@ -327,11 +329,48 @@ export function useUsdtSwap(connection, wallet) {
     await connection.confirmTransaction(signature, 'confirmed')
 
     // Measure the actual output received (handles slippage precisely).
+    // Primary source: the confirmed transaction's own pre/post token balances for our
+    // output account. This is exact and does not depend on a separate balance read,
+    // which a lagging / load-balanced RPC node can answer with pre-swap state (or "account
+    // not found" for an ATA created in this very tx) — that returned 0 and aborted
+    // "send as USDT" after the swap had already landed. Fallback: the old balance delta,
+    // re-read a few times. This block never throws: the swap has already landed.
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
     let outputDeltaRaw = 0n
-    try {
-      const bal = await connection.getTokenAccountBalance(userOutputAccount)
-      outputDeltaRaw = BigInt(bal.value.amount) - beforeRaw
-    } catch { outputDeltaRaw = 0n }
+    let measured = false
+    const outKey = userOutputAccount.toBase58()
+    for (let i = 0; i < 8 && !measured; i++) {
+      if (i > 0) await sleep(750)
+      try {
+        const tx = await connection.getParsedTransaction(signature, {
+          commitment: 'confirmed',
+          maxSupportedTransactionVersion: 0,
+        })
+        if (!tx?.meta) continue // not visible on this node yet — retry
+        if (tx.meta.err) { measured = true; break } // swap failed on chain → nothing received
+        const keys = tx.transaction.message.accountKeys.map((k) => (k.pubkey ?? k).toString())
+        const idx = keys.indexOf(outKey)
+        if (idx < 0) break // unexpected shape → use fallback
+        const amountAt = (list) => {
+          const e = (list || []).find((b) => b.accountIndex === idx)
+          return e ? BigInt(e.uiTokenAmount.amount) : 0n
+        }
+        const delta = amountAt(tx.meta.postTokenBalances) - amountAt(tx.meta.preTokenBalances)
+        // Mark as measured only once the value was computed successfully, so an
+        // unexpected response shape falls through to the balance fallback.
+        outputDeltaRaw = delta
+        measured = true
+      } catch { /* RPC error or unexpected shape — retry, then fallback */ }
+    }
+    if (!measured) {
+      for (let i = 0; i < 5 && outputDeltaRaw <= 0n; i++) {
+        if (i > 0) await sleep(1000)
+        try {
+          const bal = await connection.getTokenAccountBalance(userOutputAccount, 'confirmed')
+          outputDeltaRaw = BigInt(bal.value.amount) - beforeRaw
+        } catch { outputDeltaRaw = 0n }
+      }
+    }
 
     return { signature, outputDeltaRaw }
   }, [connection, wallet, resolvePool, buildSwapIx])
@@ -404,13 +443,12 @@ export function useUsdtSwap(connection, wallet) {
     const recipientUsdt = await getAssociatedTokenAddress(USDT_MINT, recipientPubkey)
 
     const transaction = new Transaction()
-    try {
-      await getAccount(connection, recipientUsdt)
-    } catch {
-      transaction.add(
-        createAssociatedTokenAccountInstruction(wallet.publicKey, recipientUsdt, recipientPubkey, USDT_MINT)
-      )
-    }
+    // Idempotent: creates the recipient's USDT ATA only if it is missing, and is a no-op
+    // (no rent charged) if it already exists — so neither a stale/failed existence check
+    // nor an ATA created in the meantime can make the transfer fail.
+    transaction.add(
+      createAssociatedTokenAccountIdempotentInstruction(wallet.publicKey, recipientUsdt, recipientPubkey, USDT_MINT)
+    )
     transaction.add(
       createTransferInstruction(senderUsdt, recipientUsdt, wallet.publicKey, BigInt(amountRaw))
     )
